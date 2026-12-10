@@ -125,7 +125,7 @@ main() {
 
     if [ -f "nyaadesk.py" ]; then
         echo -e "${GREEN}🚀 Lanzando Nyaa Desktop...${NC}"
-        python3 nyaadesk.py > /dev/null 2>&1 &
+        python3 nyaadesk.py > nyaadesk.log 2>&1 &
         sleep 2
         echo -e "${GREEN}✅ Aplicación iniciada. Puedes cerrar esta terminal.${NC}"
     else

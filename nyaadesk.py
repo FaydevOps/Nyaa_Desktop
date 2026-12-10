@@ -21,6 +21,8 @@ import re
 
 # Librerías de terceros (deben estar instaladas previamente)
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 import customtkinter as ctk
 from tkinter import ttk, messagebox, filedialog
@@ -306,10 +308,19 @@ IDIOMAS_TRADUCCION = {
     "Holandés": "nl"
 }
 
+# Caché simple de traducciones para evitar peticiones repetidas
+_cache_traduccion = {}
+
 def traducir_texto(texto, target_lang='es'):
-    """Traduce cualquier texto o descripción al idioma deseado usando endpoint gratuito."""
+    """Traduce cualquier texto o descripción al idioma deseado usando endpoint gratuito.
+    Incluye caché en memoria y reintentos ante fallos transitorios."""
     if not texto or not texto.strip():
         return texto
+
+    clave_cache = (texto.strip(), target_lang)
+    if clave_cache in _cache_traduccion:
+        return _cache_traduccion[clave_cache]
+
     try:
         lineas = texto.split('\n')
         resultado = []
@@ -322,8 +333,10 @@ def traducir_texto(texto, target_lang='es'):
                 bloque = linea + "\n"
         if bloque:
             resultado.append(_traducir_chunk(bloque, target_lang))
-            
-        return "".join(resultado)
+
+        traducido = "".join(resultado)
+        _cache_traduccion[clave_cache] = traducido
+        return traducido
     except Exception as e:
         print(f"Error traduciendo texto: {e}")
         return texto
@@ -340,12 +353,21 @@ def _traducir_chunk(chunk, target_lang):
             'q': chunk
         }
         url = "https://translate.googleapis.com/translate_a/single?" + urllib.parse.urlencode(params)
-        res = requests.get(url, headers=HEADERS, timeout=10)
+        # Cabeceras adicionales para reducir probabilidad de bloqueo
+        hdrs = dict(HEADERS)
+        hdrs.update({
+            'Accept': '*/*',
+            'Accept-Language': 'es,en;q=0.9',
+            'Referer': 'https://translate.google.com/',
+        })
+        res = requests.get(url, headers=hdrs, timeout=12)
         if res.status_code == 200:
             data = res.json()
             if data and isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
                 partes = [item[0] for item in data[0] if item and len(item) > 0 and item[0]]
                 return "".join(partes)
+        elif res.status_code == 429:
+            print("Traducción: rate limit (429) de Google Translate.")
     except Exception as e:
         print(f"Error en chunk de traducción: {e}")
     return chunk
@@ -372,12 +394,24 @@ class NyaaDesktopApp:
         # Variables de estado
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
+        # Reintentos automáticos ante fallos de red transitorios (429, 502, 503, 504...)
+        _retry = Retry(
+            total=3,
+            backoff_factor=0.5,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["HEAD", "GET", "OPTIONS"],
+        )
+        _adapter = HTTPAdapter(max_retries=_retry)
+        self.session.mount("https://", _adapter)
+        self.session.mount("http://", _adapter)
         self.usuario_logueado = None
+        self.verificando_sesion = True  # se pone False al terminar la verificación inicial
         self.cargar_cookies_sesion()
         
         self.favoritos = self.cargar_favoritos()
         self.torrents_lista = []
         self.torrents_filtrados = []
+        self.descargas_activas = {}     # nombre -> {proceso, nombre, url, cancelado: bool}
         
         # Detectar clientes BitTorrent
         print("=" * 60)
@@ -424,21 +458,62 @@ class NyaaDesktopApp:
         
         self.window.mainloop()
 
+    def _cookie_a_dict(self, c):
+        """Convierte una Cookie de http.cookiejar en un diccionario serializable."""
+        return {
+            'name': c.name,
+            'value': c.value,
+            'domain': c.domain,
+            'path': c.path,
+            'secure': bool(c.secure),
+            'expires': c.expires,
+        }
+
+    def _dict_a_cookie(self, d):
+        """Reconstruye una Cookie a partir de su diccionario serializado."""
+        from http.cookiejar import Cookie
+        import time
+        return Cookie(
+            version=0,
+            name=d.get('name', ''),
+            value=d.get('value', ''),
+            port=None,
+            port_specified=False,
+            domain=d.get('domain') or '.nyaa.si',
+            domain_specified=bool(d.get('domain')),
+            domain_initial_dot=bool(d.get('domain')) and str(d.get('domain')).startswith('.'),
+            path=d.get('path') or '/',
+            path_specified=bool(d.get('path')),
+            secure=bool(d.get('secure', False)),
+            expires=d.get('expires'),
+            discard=False,
+            comment=None,
+            comment_url=None,
+            rest={},
+            rfc2109=False,
+        )
+
     def cargar_cookies_sesion(self):
-        """Carga las cookies guardadas previamente para mantener la sesión abierta."""
+        """Carga las cookies guardadas previamente (con dominio) para mantener la sesión abierta."""
         if os.path.exists(self.file_cookies):
             try:
                 with open(self.file_cookies, 'r', encoding='utf-8') as f:
-                    cookies_dict = json.load(f)
-                    self.session.cookies.update(cookies_dict)
+                    cookies_data = json.load(f)
+                if isinstance(cookies_data, dict):
+                    # Formato antiguo: solo {nombre: valor}; se migra sin dominio
+                    cookies_data = [{'name': k, 'value': v} for k, v in cookies_data.items()]
+                for d in cookies_data:
+                    self.session.cookies.set_cookie(self._dict_a_cookie(d))
+                print(f"✅ Cookies cargadas: {len(cookies_data)}")
             except Exception as e:
                 print(f"Error al cargar cookies: {e}")
 
     def guardar_cookies_sesion(self):
-        """Guarda las cookies de la sesión activa en disco."""
+        """Guarda las cookies de la sesión activa en disco (con dominio y ruta)."""
         try:
+            cookies_data = [self._cookie_a_dict(c) for c in self.session.cookies]
             with open(self.file_cookies, 'w', encoding='utf-8') as f:
-                json.dump(self.session.cookies.get_dict(), f, indent=2)
+                json.dump(cookies_data, f, indent=2, ensure_ascii=False)
         except Exception as e:
             print(f"Error guardando cookies: {e}")
 
@@ -463,8 +538,21 @@ class NyaaDesktopApp:
                     self.window.after(0, lambda: self.btn_login_sidebar.configure(text="🔑 Iniciar Sesión"))
             except Exception as e:
                 print(f"No se pudo verificar sesión: {e}")
+            finally:
+                # La verificación inicial terminó: ya se puede subir torrents
+                self.verificando_sesion = False
+                self.window.after(0, self._actualizar_estado_boton_upload)
         
         threading.Thread(target=_check, daemon=True).start()
+
+    def _actualizar_estado_boton_upload(self):
+        """Habilita/deshabilita el botón de subir según estado de sesión y verificación."""
+        if self.verificando_sesion:
+            self.btn_nav_upload.configure(state="disabled", text="⏳ Verificando sesión…")
+        elif self.usuario_logueado:
+            self.btn_nav_upload.configure(state="normal", text="📤 Subir Torrent")
+        else:
+            self.btn_nav_upload.configure(state="normal", text="📤 Subir Torrent")
 
     def crear_interfaz(self):
         # Contenedor raíz dividido en Sidebar + Contenido Principal
@@ -604,6 +692,13 @@ class NyaaDesktopApp:
         self.tabview.set("AniList")
 
     def mostrar_tab_upload(self):
+        if self.verificando_sesion:
+            messagebox.showinfo(
+                "Espere un momento",
+                "La aplicación aún está verificando su sesión con Nyaa.si.\n\n"
+                "Intente de nuevo en unos segundos."
+            )
+            return
         if not self.usuario_logueado:
             messagebox.showwarning("Sesión requerida", "Debes iniciar sesión con tu cuenta de Nyaa.si para subir torrents.")
             self.abrir_dialogo_login()
@@ -787,9 +882,15 @@ class NyaaDesktopApp:
         txt_desc = ctk.CTkTextbox(modal, font=("Segoe UI", 12), wrap="word")
         txt_desc.pack(fill="both", expand=True, padx=20, pady=(0, 10))
         txt_desc.insert("1.0", "⏳ Cargando descripción original desde Nyaa.si...")
-        estado = {'original': None}  # se traduce siempre desde el original, no desde la última traducción
+        estado = {'original': None, 'cargada': False}  # se traduce siempre desde el original
 
         def _do_translate():
+            if not estado.get('cargada'):
+                messagebox.showwarning(
+                    "Espera",
+                    "La descripción aún no se ha cargado. Intenta de nuevo en unos segundos."
+                )
+                return
             target_lang_name = combo_idioma.get()
             target_code = IDIOMAS_TRADUCCION.get(target_lang_name, 'es')
 
@@ -809,7 +910,8 @@ class NyaaDesktopApp:
 
         btn_trans = ctk.CTkButton(
             f_trans, text="🌐 Traducir Ahora", font=("Segoe UI", 12, "bold"),
-            fg_color="#8B5CF6", hover_color="#7C3AED", height=32, command=_do_translate
+            fg_color="#8B5CF6", hover_color="#7C3AED", height=32, command=_do_translate,
+            state="disabled"
         )
         btn_trans.pack(side="left", padx=10, pady=8)
 
@@ -849,9 +951,11 @@ class NyaaDesktopApp:
                 
                 desc_text = desc_div.text.strip() if desc_div else "Sin descripción provista por el uploader."
                 estado['original'] = desc_text
+                estado['cargada'] = True
 
                 modal.after(0, lambda: txt_desc.delete("1.0", "end"))
                 modal.after(0, lambda: txt_desc.insert("1.0", desc_text))
+                modal.after(0, lambda: btn_trans.configure(state="normal"))
             except Exception as e:
                 modal.after(0, lambda: txt_desc.delete("1.0", "end"))
                 modal.after(0, lambda e=e: txt_desc.insert("1.0", f"Error al descargar descripción: {e}"))
@@ -1384,14 +1488,124 @@ class NyaaDesktopApp:
         lbl = ctk.CTkLabel(f, text="📥 Gestor de Descargas Activas", font=("Segoe UI", 16, "bold"))
         lbl.pack(anchor="w", pady=(0, 10))
 
-        self.scroll_dl = ctk.CTkScrollableFrame(f, fg_color="#12141D")
-        self.scroll_dl.pack(fill="both", expand=True, pady=(0, 10))
+        # Tabla de descargas activas
+        cols = ("Nombre", "Cliente", "Estado", "Progreso")
+        self.tree_dl = ttk.Treeview(
+            f, columns=cols, show="headings", selectmode="browse", height=8
+        )
+        for c in cols:
+            self.tree_dl.heading(c, text=c)
+        self.tree_dl.column("Nombre", width=340)
+        self.tree_dl.column("Cliente", width=100)
+        self.tree_dl.column("Estado", width=140)
+        self.tree_dl.column("Progreso", width=100)
+
+        scroll_dl = ttk.Scrollbar(f, orient="vertical", command=self.tree_dl.yview)
+        self.tree_dl.configure(yscrollcommand=scroll_dl.set)
+
+        self.tree_dl.pack(side="left", fill="both", expand=True, pady=(0, 10))
+        scroll_dl.pack(side="right", fill="y", pady=(0, 10))
+
+        # Botones de acción
+        f_btns = ctk.CTkFrame(f, fg_color="transparent")
+        f_btns.pack(fill="x", pady=(0, 10))
+
+        btn_cancelar = ctk.CTkButton(
+            f_btns, text="🛑 Cancelar Seleccionada", font=("Segoe UI", 12, "bold"),
+            fg_color="#EF4444", hover_color="#B91C1C", height=34,
+            command=self.cancelar_descarga_seleccionada
+        )
+        btn_cancelar.pack(side="left", padx=(0, 10))
+
+        btn_limpiar = ctk.CTkButton(
+            f_btns, text="🧹 Limpiar Completadas", font=("Segoe UI", 12),
+            fg_color="#6B7280", hover_color="#4B5563", height=34,
+            command=self.limpiar_descargas_completadas
+        )
+        btn_limpiar.pack(side="left", padx=(0, 10))
 
         btn_folder = ctk.CTkButton(
             f, text="📂 Abrir Carpeta de Descargas", font=("Segoe UI", 13), height=38,
             command=lambda: abrir_recurso(self.dir_descargas)
         )
         btn_folder.pack(anchor="w")
+
+        # Refrescar la lista cada 2 segundos
+        self._refrescar_lista_descargas()
+
+    def _refrescar_lista_descargas(self):
+        """Redibuja la tabla de descargas activas y se reprograma cada 2 s."""
+        try:
+            for item in self.tree_dl.get_children():
+                self.tree_dl.delete(item)
+            for nombre, info in self.descargas_activas.items():
+                estado = info.get("estado", "Descargando…")
+                progreso = info.get("progreso", "")
+                cliente = info.get("cliente", "—")
+                self.tree_dl.insert("", "end", values=(nombre, cliente, estado, progreso), tag=nombre)
+        except Exception:
+            pass
+        # Reprogramar solo si la ventana aún existe
+        try:
+            self.window.after(2000, self._refrescar_lista_descargas)
+        except Exception:
+            pass
+
+    def _registrar_descarga(self, nombre, cliente, url):
+        self.descargas_activas[nombre] = {
+            "estado": "Iniciando…",
+            "progreso": "",
+            "cliente": cliente,
+            "url": url,
+            "cancelado": False,
+            "proc": None,
+        }
+
+    def _actualizar_descarga(self, nombre, **campos):
+        if nombre in self.descargas_activas:
+            self.descargas_activas[nombre].update(campos)
+
+    def _finalizar_descarga(self, nombre, exitoso=True):
+        info = self.descargas_activas.pop(nombre, None)
+        if info is None:
+            return
+        if exitoso:
+            self.window.after(0, lambda: self.mostrar_notificacion_descarga_completa(nombre))
+        else:
+            self.window.after(0, lambda: self.lbl_status.configure(text=f"❌ Descarga cancelada/falló: {nombre[:30]}…"))
+
+    def cancelar_descarga_seleccionada(self):
+        sel = self.tree_dl.selection()
+        if not sel:
+            messagebox.showinfo("Selección requerida", "Selecciona una descarga de la lista.")
+            return
+        item = sel[0]
+        tags = self.tree_dl.item(item, "tags")
+        if not tags:
+            return
+        nombre = tags[0]
+        self.cancelar_descarga(nombre)
+
+    def cancelar_descarga(self, nombre):
+        info = self.descargas_activas.get(nombre)
+        if not info:
+            return
+        info["cancelado"] = True
+        proc = info.get("proc")
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        self._actualizar_descarga(nombre, estado="Cancelando…")
+
+    def limpiar_descargas_completadas(self):
+        # Las descargas ya finalizadas se quitan de descargas_activas en _finalizar_descarga,
+        # así que aquí solo limpiamos filas huérfanas de la tabla si quedaran.
+        for item in self.tree_dl.get_children():
+            tags = self.tree_dl.item(item, "tags")
+            if tags and tags[0] not in self.descargas_activas:
+                self.tree_dl.delete(item)
 
     # =========================================================
     # NUEVA LÓGICA DE DESCARGA (soporta .torrent y magnet)
@@ -1434,6 +1648,11 @@ class NyaaDesktopApp:
 
         nombre = torrent.get('nombre', 'Torrent')
 
+        # Evitar descargas duplicadas del mismo nombre
+        if nombre in self.descargas_activas:
+            messagebox.showinfo("Ya en descarga", f"'{nombre}' ya se está descargando.")
+            return
+
         # Priorizar aria2 porque siempre espera a que termine la descarga
         if self.aria2_disponible:
             self.descargar_con_aria2(url, nombre)
@@ -1459,12 +1678,26 @@ class NyaaDesktopApp:
         def _dl():
             tmp_path = None
             try:
+                # Registrar descarga activa
+                self._registrar_descarga(nombre, cliente, url)
+                self.window.after(0, self._refrescar_lista_descargas)
+
                 fuente, tmp_path = self._preparar_fuente(url)
                 icono = "🧲" if url.startswith('magnet:') else "⬇️"
                 self.window.after(0, lambda: self.lbl_status.configure(
                     text=f"{icono} Descargando con {cliente}: {nombre[:30]}..."
                 ))
+                self._actualizar_descarga(nombre, estado="Descargando…")
+                self.window.after(0, self._refrescar_lista_descargas)
+
                 codigo, salida = ejecutar(construir_cmd(fuente))
+
+                # Si fue cancelada, no tratar como éxito
+                if self.descargas_activas.get(nombre, {}).get("cancelado"):
+                    self._finalizar_descarga(nombre, exitoso=False)
+                    self.window.after(0, self._refrescar_lista_descargas)
+                    return
+
                 if codigo == 0:
                     self.window.after(0, lambda: self.mostrar_notificacion_descarga_completa(nombre))
                 else:
@@ -1476,33 +1709,51 @@ class NyaaDesktopApp:
                     self.window.after(0, lambda: self.lbl_status.configure(
                         text=f"❌ Falló la descarga de {nombre[:30]}..."
                     ))
+                    self._finalizar_descarga(nombre, exitoso=False)
             except subprocess.TimeoutExpired:
                 self.window.after(0, lambda: messagebox.showerror(
                     "Timeout",
                     "La descarga ha excedido el tiempo límite (1 hora). Puede que no haya seeds suficientes."
                 ))
                 self.window.after(0, lambda: self.lbl_status.configure(text="⏰ Tiempo de descarga agotado"))
+                self._finalizar_descarga(nombre, exitoso=False)
             except Exception as e:
                 self.window.after(0, lambda e=e: messagebox.showerror(f"Error {cliente}", str(e)))
                 self.window.after(0, lambda: self.lbl_status.configure(text="❌ Error en la descarga"))
+                self._finalizar_descarga(nombre, exitoso=False)
             finally:
                 if tmp_path and os.path.exists(tmp_path):
                     try:
                         os.remove(tmp_path)
                     except OSError:
                         pass
+                # Asegurar salida de descargas_activas si aún está
+                self.descargas_activas.pop(nombre, None)
+                self.window.after(0, self._refrescar_lista_descargas)
 
         threading.Thread(target=_dl, daemon=True).start()
 
     def descargar_con_transmission(self, url, nombre):
         """Descarga usando transmission-cli (no tiene opción para salir al terminar)."""
         def _ejecutar(cmd, limite=3600):
-            # transmission-cli se queda compartiendo para siempre: se corta al ver "Seeding" (100%)
+            # transmission-cli se queda compartiendo para siempre: se corta al ver "Seeding" (100%).
+            # Temporizador de seguridad: si se pasa el límite, mata el proceso para que read1
+            # reciba EOF y el hilo no se quede bloqueado para siempre.
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            # Guardar referencia al proceso para permitir cancelar desde la UI
+            self._actualizar_descarga(nombre, proc=proc, estado="Descargando…")
+            self.window.after(0, self._refrescar_lista_descargas)
+
+            timer = threading.Timer(limite, proc.kill)
+            timer.start()
             salida = b''
             inicio = time.time()
             try:
                 while True:
+                    # Chequear cancelación solicitada desde la UI
+                    if self.descargas_activas.get(nombre, {}).get("cancelado"):
+                        proc.kill()
+                        return -1, "Descarga cancelada por el usuario."
                     trozo = proc.stdout.read1(1024)
                     if not trozo and proc.poll() is not None:
                         return proc.returncode, salida.decode('utf-8', 'replace')
@@ -1512,6 +1763,7 @@ class NyaaDesktopApp:
                     if time.time() - inicio > limite:
                         raise subprocess.TimeoutExpired(cmd, limite)
             finally:
+                timer.cancel()
                 if proc.poll() is None:
                     proc.terminate()
                     try:
@@ -1528,8 +1780,37 @@ class NyaaDesktopApp:
     def descargar_con_aria2(self, url, nombre):
         """Descarga usando aria2c (con --seed-time=0 termina al completar)."""
         def _ejecutar(cmd):
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
-            return result.returncode, result.stderr or result.stdout
+            # Usamos Popen en lugar de run para poder cancelar la descarga desde la UI
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self._actualizar_descarga(nombre, proc=proc, estado="Descargando…")
+            self.window.after(0, self._refrescar_lista_descargas)
+
+            salida = b''
+            inicio = time.time()
+            try:
+                while True:
+                    # Chequear cancelación solicitada desde la UI
+                    if self.descargas_activas.get(nombre, {}).get("cancelado"):
+                        proc.kill()
+                        return -1, "Descarga cancelada por el usuario."
+                    trozo = proc.stdout.read1(4096)
+                    if not trozo and proc.poll() is not None:
+                        break
+                    if trozo:
+                        salida += trozo.encode('utf-8', 'replace') if isinstance(trozo, str) else trozo
+                    if time.time() - inicio > 3600:
+                        raise subprocess.TimeoutExpired(cmd, 3600)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+
+            rc = proc.poll() if proc.poll() is not None else 0
+            texto = salida.decode('utf-8', 'replace') if isinstance(salida, bytes) else salida
+            return rc, texto
 
         self._ejecutar_descarga(
             "aria2", url, nombre,
